@@ -1,4 +1,4 @@
-{***************************************************************************}
+﻿{***************************************************************************}
 {                                                                           }
 {           Dext.Nats                                                     }
 {                                                                           }
@@ -31,10 +31,10 @@ interface
 
 uses
   System.SysUtils,
-  System.Classes,
-  System.JSON,
-  System.Generics.Collections,
-  Dext.Core.Span;
+  Dext.Collections.Dict,
+  Dext.Collections,
+  Dext.Core.Span,
+  Dext.Json.Utf8;
 
 const
   NATS_DEFAULT_PORT = 4222;
@@ -58,6 +58,8 @@ type
   EDextNatsServerError = class(EDextNatsException);
   /// <summary>Raised when the requested operation needs a TLS handshake, which is not yet implemented.</summary>
   EDextNatsNotSupported = class(EDextNatsException);
+  /// <summary>Raised when a request/reply gets an inline 503 "no responders" status from the server.</summary>
+  EDextNatsNoResponders = class(EDextNatsException);
 
   /// <summary>A single NATS message header (name/value pair).</summary>
   TNatsHeader = TPair<string, string>;
@@ -81,25 +83,53 @@ type
     function Encode: TBytes;
   end;
 
-  /// <summary>Fields advertised by the server in its initial INFO message.</summary>
+  /// <summary>
+  ///   Fields advertised by the server in INFO (initial handshake and async topology
+  ///   refreshes). Only wire keys from the NATS client protocol / server Info JSON —
+  ///   no invented account-limit objects. Snapshot is exposed as
+  ///   <c>TDextNatsClient.ServerInfo</c>.
+  /// </summary>
   TNatsServerInfo = record
     ServerId: string;
     ServerName: string;
     Version: string;
     Proto: Integer;
     GoVersion: string;
+    /// <summary>Build hash from INFO <c>git_commit</c> (optional).</summary>
+    GitCommit: string;
     Host: string;
     Port: Integer;
+    /// <summary>Server-advertised IP from INFO <c>ip</c> (optional; often route-oriented).</summary>
+    Ip: string;
     HeadersSupported: Boolean;
+    /// <summary>Server max payload bytes (<c>max_payload</c>) — primary size limit on INFO.</summary>
     MaxPayload: Int64;
     ClientId: Int64;
     ClientIp: string;
     AuthRequired: Boolean;
     TlsRequired: Boolean;
+    /// <summary>INFO <c>tls_verify</c> — client cert required when true.</summary>
+    TlsVerify: Boolean;
     TlsAvailable: Boolean;
     Jetstream: Boolean;
+    /// <summary>JetStream API level from INFO <c>api_lvl</c> (0 when absent).</summary>
+    JsApiLevel: Integer;
     Nonce: string;
+    /// <summary>Cluster name from INFO <c>cluster</c>.</summary>
+    Cluster: string;
+    /// <summary>INFO <c>cluster_dynamic</c>.</summary>
+    ClusterDynamic: Boolean;
+    /// <summary>Configured NATS / JetStream domain (<c>domain</c>) when set.</summary>
+    Domain: string;
+    /// <summary>Remote account name this connection binds to (<c>remote_account</c>).</summary>
+    RemoteAccount: string;
+    /// <summary>True when the bound account is the system account (<c>acc_is_sys</c>).</summary>
+    IsSystemAccount: Boolean;
+    /// <summary>Lame Duck Mode (<c>ldm</c>) — server draining; clients should migrate.</summary>
+    LameDuckMode: Boolean;
     ConnectUrls: TArray<string>;
+    /// <summary>WebSocket connect URLs from INFO <c>ws_connect_urls</c>.</summary>
+    WsConnectUrls: TArray<string>;
     /// <summary>Parses a server INFO JSON payload (without the leading "INFO " token).</summary>
     class function Parse(const AJson: string): TNatsServerInfo; static;
   end;
@@ -120,8 +150,10 @@ type
     Headers: Boolean;
     NoResponders: Boolean;
     JWT: string;
+    /// <summary>Public NKey (e.g. <c>U…</c>) for bare NKey auth; empty when using JWT credentials.</summary>
+    Nkey: string;
     Sig: string;
-    /// <summary>Returns sensible defaults: Delphi client identity, protocol 1, headers and echo enabled.</summary>
+    /// <summary>Returns sensible defaults: Delphi client identity, protocol 1, headers, echo and no_responders enabled.</summary>
     class function CreateDefault: TNatsConnectOptions; static;
     /// <summary>Serializes the record to the JSON payload expected after the CONNECT keyword.</summary>
     function ToJson: string;
@@ -162,7 +194,7 @@ type
     FPendingTotalBytes: Integer;
     function IndexOfCrLf(AStart: Integer): Integer;
     procedure ShiftBuffer(ACount: Integer);
-    function ParseControlLine(const ALine: string; out AFrame: TNatsFrame;
+    function ParseControlLine(AOffset, ALength: Integer; out AFrame: TNatsFrame;
       out AHeaderBytes, ATotalBytes: Integer): Boolean;
   public
     constructor Create;
@@ -188,14 +220,6 @@ function NatsNewInbox: string;
 function NatsBoolStr(AValue: Boolean): string;
 /// <summary>Escapes a string for safe embedding inside a JSON string literal.</summary>
 function NatsJsonEscape(const S: string): string;
-/// <summary>Reads a string field from AObj, or ADefault if absent/null.</summary>
-function NatsJsonGetStr(AObj: TJSONObject; const AKey: string; const ADefault: string = ''): string;
-/// <summary>Reads an Integer field from AObj, or ADefault if absent/null/unparsable.</summary>
-function NatsJsonGetInt(AObj: TJSONObject; const AKey: string; ADefault: Integer = 0): Integer;
-/// <summary>Reads an Int64 field from AObj, or ADefault if absent/null/unparsable.</summary>
-function NatsJsonGetInt64(AObj: TJSONObject; const AKey: string; ADefault: Int64 = 0): Int64;
-/// <summary>Reads a Boolean field from AObj, or ADefault if absent/null.</summary>
-function NatsJsonGetBool(AObj: TJSONObject; const AKey: string; ADefault: Boolean = False): Boolean;
 
 /// <summary>Encodes a CONNECT control line from the given options.</summary>
 function NatsEncodeConnect(const AOptions: TNatsConnectOptions): TBytes;
@@ -204,6 +228,8 @@ function NatsEncodePub(const ASubject, AReplyTo: string; const APayload: TBytes)
 /// <summary>Encodes an HPUB frame (control line + header block + payload + trailing CRLF).</summary>
 function NatsEncodeHPub(const ASubject, AReplyTo: string; const AHeaders: TNatsHeaders;
   const APayload: TBytes): TBytes;
+/// <summary>Parses a decoded NATS header block (NATS/1.0 status line + name: value lines).</summary>
+procedure NatsParseHeaderBlock(const ABlock: string; out AHeaders: TNatsHeaders; out AStatusCode: Integer);
 /// <summary>Encodes a SUB control line.</summary>
 function NatsEncodeSub(const ASubject, AQueue: string; ASid: Integer): TBytes;
 /// <summary>Encodes an UNSUB control line. AMaxMsgs &lt;= 0 unsubscribes immediately.</summary>
@@ -214,6 +240,205 @@ function NatsEncodePing: TBytes;
 function NatsEncodePong: TBytes;
 
 implementation
+
+type
+  /// <summary>Growable byte sink used by frame encoders and CONNECT JSON (implementation only).</summary>
+  PNatsByteWriter = ^TNatsByteWriter;
+  TNatsByteWriter = record
+  private
+    FBuf: TBytes;
+    FLen: Integer;
+  public
+    procedure Reset;
+    procedure EnsureCapacity(ANeeded: Integer);
+    procedure WriteByte(AValue: Byte); inline;
+    procedure WriteBytes(AData: Pointer; ALength: Integer); overload;
+    procedure WriteBytes(const AData: TBytes); overload;
+    procedure WriteAscii(const S: string);
+    procedure WriteUtf8(const S: string);
+    procedure WriteCrLf; inline;
+    procedure WriteIntDec(AValue: Integer);
+    function ToBytes: TBytes;
+  end;
+
+var
+  GNatsEncodedPing: TBytes;
+  GNatsEncodedPong: TBytes;
+
+{ TNatsByteWriter }
+
+procedure TNatsByteWriter.Reset;
+begin
+  FLen := 0;
+end;
+
+procedure TNatsByteWriter.EnsureCapacity(ANeeded: Integer);
+var
+  cap: Integer;
+begin
+  if ANeeded <= Length(FBuf) then
+    Exit;
+  // Geometric / next power-of-two capacity (avoids +N linear realloc churn).
+  cap := Length(FBuf);
+  if cap = 0 then
+    cap := 256;
+  while cap < ANeeded do
+  begin
+    if cap > (MaxInt div 2) then
+    begin
+      cap := ANeeded;
+      Break;
+    end;
+    cap := cap * 2;
+  end;
+  SetLength(FBuf, cap);
+end;
+
+procedure TNatsByteWriter.WriteByte(AValue: Byte);
+begin
+  EnsureCapacity(FLen + 1);
+  FBuf[FLen] := AValue;
+  Inc(FLen);
+end;
+
+procedure TNatsByteWriter.WriteBytes(AData: Pointer; ALength: Integer);
+begin
+  if (ALength <= 0) or (AData = nil) then
+    Exit;
+  EnsureCapacity(FLen + ALength);
+  Move(AData^, FBuf[FLen], ALength);
+  Inc(FLen, ALength);
+end;
+
+procedure TNatsByteWriter.WriteBytes(const AData: TBytes);
+begin
+  if Length(AData) = 0 then
+    Exit;
+  WriteBytes(@AData[0], Length(AData));
+end;
+
+procedure TNatsByteWriter.WriteAscii(const S: string);
+var
+  i, n: Integer;
+  p: PByte;
+begin
+  n := Length(S);
+  if n = 0 then
+    Exit;
+  for i := 1 to n do
+    if Ord(S[i]) > 127 then
+    begin
+      // Fall back to UTF-8 for non-ASCII (subjects are normally ASCII).
+      WriteUtf8(S);
+      Exit;
+    end;
+  EnsureCapacity(FLen + n);
+  p := @FBuf[FLen];
+  for i := 1 to n do
+  begin
+    p^ := Byte(Ord(S[i]));
+    Inc(p);
+  end;
+  Inc(FLen, n);
+end;
+
+procedure TNatsByteWriter.WriteUtf8(const S: string);
+var
+  n, written: Integer;
+  i: Integer;
+  p: PByte;
+  ascii: Boolean;
+begin
+  n := Length(S);
+  if n = 0 then
+    Exit;
+
+  ascii := True;
+  for i := 1 to n do
+    if Ord(S[i]) > 127 then
+    begin
+      ascii := False;
+      Break;
+    end;
+
+  if ascii then
+  begin
+    EnsureCapacity(FLen + n);
+    p := @FBuf[FLen];
+    for i := 1 to n do
+    begin
+      p^ := Byte(Ord(S[i]));
+      Inc(p);
+    end;
+    Inc(FLen, n);
+    Exit;
+  end;
+
+  written := TEncoding.UTF8.GetByteCount(S);
+  EnsureCapacity(FLen + written);
+  written := TEncoding.UTF8.GetBytes(S, 1, n, FBuf, FLen);
+  Inc(FLen, written);
+end;
+
+procedure TNatsByteWriter.WriteCrLf;
+begin
+  EnsureCapacity(FLen + 2);
+  FBuf[FLen] := 13;
+  FBuf[FLen + 1] := 10;
+  Inc(FLen, 2);
+end;
+
+procedure TNatsByteWriter.WriteIntDec(AValue: Integer);
+var
+  tmp: array[0..11] of Byte;
+  i, n: Integer;
+  v: Cardinal;
+  neg: Boolean;
+begin
+  if AValue = 0 then
+  begin
+    WriteByte(Ord('0'));
+    Exit;
+  end;
+
+  neg := AValue < 0;
+  if AValue = Low(Integer) then
+  begin
+    WriteAscii('-2147483648');
+    Exit;
+  end;
+
+  if neg then
+    v := Cardinal(-AValue)
+  else
+    v := Cardinal(AValue);
+
+  n := 0;
+  while v > 0 do
+  begin
+    tmp[n] := Byte(Ord('0') + (v mod 10));
+    v := v div 10;
+    Inc(n);
+  end;
+
+  if neg then
+    WriteByte(Ord('-'));
+  for i := n - 1 downto 0 do
+    WriteByte(tmp[i]);
+end;
+
+function TNatsByteWriter.ToBytes: TBytes;
+begin
+  SetLength(Result, FLen);
+  if FLen > 0 then
+    Move(FBuf[0], Result[0], FLen);
+end;
+
+procedure NatsUtf8WriteToByteWriter(AContext, AData: Pointer; ALength: Integer);
+begin
+  if (ALength > 0) and (AContext <> nil) then
+    PNatsByteWriter(AContext)^.WriteBytes(AData, ALength);
+end;
 
 { Small helpers }
 
@@ -251,73 +476,80 @@ begin
   end;
 end;
 
-function NatsConcatBytes(const AParts: array of TBytes): TBytes;
-var
-  total, pos, i: Integer;
+function NatsBytesToUtf8(const ABuf: TBytes; AOffset, ALength: Integer): string;
 begin
-  total := 0;
-  for i := 0 to High(AParts) do
-    Inc(total, Length(AParts[i]));
+  if ALength <= 0 then
+    Result := ''
+  else
+    Result := TEncoding.UTF8.GetString(ABuf, AOffset, ALength);
+end;
 
-  SetLength(Result, total);
-  pos := 0;
-  for i := 0 to High(AParts) do
+function NatsOpcodeEquals(const ABuf: TBytes; AOffset, ALength: Integer;
+  const AOpcode: RawByteString): Boolean;
+var
+  i: Integer;
+begin
+  if ALength <> Length(AOpcode) then
+    Exit(False);
+  for i := 1 to ALength do
+    if ABuf[AOffset + i - 1] <> Byte(AOpcode[i]) then
+      Exit(False);
+  Result := True;
+end;
+
+function NatsNextToken(const ABuf: TBytes; var APos: Integer; ALineEnd: Integer;
+  out ATokStart, ATokLen: Integer): Boolean;
+begin
+  while (APos < ALineEnd) and (ABuf[APos] = Ord(' ')) do
+    Inc(APos);
+  if APos >= ALineEnd then
+    Exit(False);
+  ATokStart := APos;
+  while (APos < ALineEnd) and (ABuf[APos] <> Ord(' ')) do
+    Inc(APos);
+  ATokLen := APos - ATokStart;
+  Result := True;
+end;
+
+function NatsTryParseIntDec(const ABuf: TBytes; AOffset, ALength: Integer;
+  out AValue: Integer): Boolean;
+var
+  i: Integer;
+  neg: Boolean;
+  v: Integer;
+  d: Integer;
+begin
+  AValue := 0;
+  if ALength <= 0 then
+    Exit(False);
+
+  i := 0;
+  neg := False;
+  if ABuf[AOffset] = Ord('-') then
   begin
-    if Length(AParts[i]) > 0 then
-      Move(AParts[i][0], Result[pos], Length(AParts[i]));
-    Inc(pos, Length(AParts[i]));
+    neg := True;
+    Inc(i);
+    if i >= ALength then
+      Exit(False);
   end;
-end;
 
-function NatsJsonGetStr(AObj: TJSONObject; const AKey: string; const ADefault: string = ''): string;
-var
-  v: TJSONValue;
-begin
-  Result := ADefault;
-  if not Assigned(AObj) then Exit;
-  v := AObj.GetValue(AKey);
-  if Assigned(v) and not (v is TJSONNull) then
-    Result := v.Value;
-end;
+  v := 0;
+  while i < ALength do
+  begin
+    d := ABuf[AOffset + i] - Ord('0');
+    if (d < 0) or (d > 9) then
+      Exit(False);
+    if v > (MaxInt - d) div 10 then
+      Exit(False);
+    v := v * 10 + d;
+    Inc(i);
+  end;
 
-function NatsJsonGetInt(AObj: TJSONObject; const AKey: string; ADefault: Integer = 0): Integer;
-var
-  v: TJSONValue;
-begin
-  Result := ADefault;
-  if not Assigned(AObj) then Exit;
-  v := AObj.GetValue(AKey);
-  if Assigned(v) and not (v is TJSONNull) then
-    Result := StrToIntDef(v.Value, ADefault);
-end;
-
-function NatsJsonGetInt64(AObj: TJSONObject; const AKey: string; ADefault: Int64 = 0): Int64;
-var
-  v: TJSONValue;
-begin
-  Result := ADefault;
-  if not Assigned(AObj) then Exit;
-  v := AObj.GetValue(AKey);
-  if Assigned(v) and not (v is TJSONNull) then
-    Result := StrToInt64Def(v.Value, ADefault);
-end;
-
-function NatsJsonGetBool(AObj: TJSONObject; const AKey: string; ADefault: Boolean = False): Boolean;
-var
-  v: TJSONValue;
-begin
-  Result := ADefault;
-  if not Assigned(AObj) then Exit;
-  v := AObj.GetValue(AKey);
-  if Assigned(v) and not (v is TJSONNull) then
-    Result := (v is TJSONTrue) or SameText(v.Value, 'true');
-end;
-
-/// <summary>Splits a NATS control line on single spaces, ignoring empty tokens
-/// caused by accidental repeated separators.</summary>
-function NatsSplitLine(const ALine: string): TArray<string>;
-begin
-  Result := ALine.Split([' '], TStringSplitOptions.ExcludeEmpty);
+  if neg then
+    AValue := -v
+  else
+    AValue := v;
+  Result := True;
 end;
 
 function NatsNewInbox: string;
@@ -331,6 +563,69 @@ begin
   raw := StringReplace(raw, '}', '', [rfReplaceAll]);
   raw := StringReplace(raw, '-', '', [rfReplaceAll]);
   Result := NATS_INBOX_PREFIX + LowerCase(raw);
+end;
+
+procedure WriteConnectJson(const AOptions: TNatsConnectOptions; var AWriter: TNatsByteWriter);
+var
+  jw: TUtf8JsonWriter;
+begin
+  jw := TUtf8JsonWriter.Create(@AWriter, NatsUtf8WriteToByteWriter, False);
+  jw.WriteStartObject;
+
+  jw.WritePropertyName('verbose');
+  jw.WriteBoolean(AOptions.Verbose);
+  jw.WritePropertyName('pedantic');
+  jw.WriteBoolean(AOptions.Pedantic);
+  jw.WritePropertyName('tls_required');
+  jw.WriteBoolean(AOptions.TlsRequired);
+
+  if AOptions.AuthToken <> '' then
+  begin
+    jw.WritePropertyName('auth_token');
+    jw.WriteString(AOptions.AuthToken);
+  end;
+  if AOptions.User <> '' then
+  begin
+    jw.WritePropertyName('user');
+    jw.WriteString(AOptions.User);
+  end;
+  if AOptions.Password <> '' then
+  begin
+    jw.WritePropertyName('pass');
+    jw.WriteString(AOptions.Password);
+  end;
+  if AOptions.JWT <> '' then
+  begin
+    jw.WritePropertyName('jwt');
+    jw.WriteString(AOptions.JWT);
+  end;
+  if AOptions.Nkey <> '' then
+  begin
+    jw.WritePropertyName('nkey');
+    jw.WriteString(AOptions.Nkey);
+  end;
+  if AOptions.Sig <> '' then
+  begin
+    jw.WritePropertyName('sig');
+    jw.WriteString(AOptions.Sig);
+  end;
+
+  jw.WritePropertyName('name');
+  jw.WriteString(AOptions.Name);
+  jw.WritePropertyName('lang');
+  jw.WriteString(AOptions.Lang);
+  jw.WritePropertyName('version');
+  jw.WriteString(AOptions.Version);
+  jw.WritePropertyName('protocol');
+  jw.WriteNumber(AOptions.Protocol);
+  jw.WritePropertyName('echo');
+  jw.WriteBoolean(AOptions.Echo);
+  jw.WritePropertyName('headers');
+  jw.WriteBoolean(AOptions.Headers);
+  jw.WritePropertyName('no_responders');
+  jw.WriteBoolean(AOptions.NoResponders);
+
+  jw.WriteEndObject;
 end;
 
 { TNatsHeadersHelper }
@@ -425,46 +720,214 @@ end;
 
 class function TNatsServerInfo.Parse(const AJson: string): TNatsServerInfo;
 var
-  obj: TJSONObject;
-  urlsArr: TJSONValue;
-  arr: TJSONArray;
-  i: Integer;
+  bytes: TBytes;
+  span: TByteSpan;
+  reader: TUtf8JsonReader;
+
+  procedure ReadStringArray(var ADest: TArray<string>);
+  var
+    items: TArray<string>;
+    count: Integer;
+  begin
+    count := 0;
+    if reader.Read then
+    begin
+      if reader.TokenType = TJsonTokenType.StartArray then
+      begin
+        while reader.Read do
+        begin
+          if reader.TokenType = TJsonTokenType.EndArray then
+            Break;
+          if reader.TokenType = TJsonTokenType.StringValue then
+          begin
+            if count >= Length(items) then
+              SetLength(items, count + 4);
+            items[count] := reader.GetString;
+            Inc(count);
+          end
+          else if reader.TokenType in [TJsonTokenType.StartObject, TJsonTokenType.StartArray] then
+            reader.Skip;
+        end;
+      end
+      else if reader.TokenType in [TJsonTokenType.StartObject, TJsonTokenType.StartArray] then
+        reader.Skip;
+    end;
+    SetLength(items, count);
+    ADest := items;
+  end;
+
 begin
-  FillChar(Result, SizeOf(Result), 0);
+  Result := Default(TNatsServerInfo);
   if Trim(AJson) = '' then
     raise EDextNatsProtocolError.Create('Empty INFO payload received from NATS server');
 
-  obj := TJSONObject.ParseJSONValue(AJson) as TJSONObject;
-  if not Assigned(obj) then
-    raise EDextNatsProtocolError.CreateFmt('Malformed INFO payload received from NATS server: %s', [AJson]);
-  try
-    Result.ServerId := NatsJsonGetStr(obj, 'server_id');
-    Result.ServerName := NatsJsonGetStr(obj, 'server_name');
-    Result.Version := NatsJsonGetStr(obj, 'version');
-    Result.Proto := NatsJsonGetInt(obj, 'proto');
-    Result.GoVersion := NatsJsonGetStr(obj, 'go');
-    Result.Host := NatsJsonGetStr(obj, 'host');
-    Result.Port := NatsJsonGetInt(obj, 'port');
-    Result.HeadersSupported := NatsJsonGetBool(obj, 'headers');
-    Result.MaxPayload := NatsJsonGetInt64(obj, 'max_payload');
-    Result.ClientId := NatsJsonGetInt64(obj, 'client_id');
-    Result.ClientIp := NatsJsonGetStr(obj, 'client_ip');
-    Result.AuthRequired := NatsJsonGetBool(obj, 'auth_required');
-    Result.TlsRequired := NatsJsonGetBool(obj, 'tls_required');
-    Result.TlsAvailable := NatsJsonGetBool(obj, 'tls_available');
-    Result.Jetstream := NatsJsonGetBool(obj, 'jetstream');
-    Result.Nonce := NatsJsonGetStr(obj, 'nonce');
+  bytes := TEncoding.UTF8.GetBytes(AJson);
+  if Length(bytes) = 0 then
+    raise EDextNatsProtocolError.Create('Empty INFO payload received from NATS server');
 
-    urlsArr := obj.GetValue('connect_urls');
-    if Assigned(urlsArr) and (urlsArr is TJSONArray) then
+  span := TByteSpan.Create(@bytes[0], Length(bytes));
+  try
+    reader := TUtf8JsonReader.Create(span);
+    if (not reader.Read) or (reader.TokenType <> TJsonTokenType.StartObject) then
+      raise EDextNatsProtocolError.CreateFmt(
+        'Malformed INFO payload received from NATS server: %s', [AJson]);
+
+    while reader.Read do
     begin
-      arr := TJSONArray(urlsArr);
-      SetLength(Result.ConnectUrls, arr.Count);
-      for i := 0 to arr.Count - 1 do
-        Result.ConnectUrls[i] := arr.Items[i].Value;
+      if reader.TokenType = TJsonTokenType.EndObject then
+        Break;
+      if reader.TokenType <> TJsonTokenType.PropertyName then
+        Continue;
+
+      if reader.ValueSpanEquals('server_id') then
+      begin
+        if reader.Read then
+          Result.ServerId := reader.GetString;
+      end
+      else if reader.ValueSpanEquals('server_name') then
+      begin
+        if reader.Read then
+          Result.ServerName := reader.GetString;
+      end
+      else if reader.ValueSpanEquals('version') then
+      begin
+        if reader.Read then
+          Result.Version := reader.GetString;
+      end
+      else if reader.ValueSpanEquals('proto') then
+      begin
+        if reader.Read then
+          Result.Proto := reader.GetInt32;
+      end
+      else if reader.ValueSpanEquals('go') then
+      begin
+        if reader.Read then
+          Result.GoVersion := reader.GetString;
+      end
+      else if reader.ValueSpanEquals('git_commit') then
+      begin
+        if reader.Read then
+          Result.GitCommit := reader.GetString;
+      end
+      else if reader.ValueSpanEquals('host') then
+      begin
+        if reader.Read then
+          Result.Host := reader.GetString;
+      end
+      else if reader.ValueSpanEquals('port') then
+      begin
+        if reader.Read then
+          Result.Port := reader.GetInt32;
+      end
+      else if reader.ValueSpanEquals('ip') then
+      begin
+        if reader.Read then
+          Result.Ip := reader.GetString;
+      end
+      else if reader.ValueSpanEquals('headers') then
+      begin
+        if reader.Read then
+          Result.HeadersSupported := reader.GetBoolean;
+      end
+      else if reader.ValueSpanEquals('max_payload') then
+      begin
+        if reader.Read then
+          Result.MaxPayload := reader.GetInt64;
+      end
+      else if reader.ValueSpanEquals('client_id') then
+      begin
+        if reader.Read then
+          Result.ClientId := reader.GetInt64;
+      end
+      else if reader.ValueSpanEquals('client_ip') then
+      begin
+        if reader.Read then
+          Result.ClientIp := reader.GetString;
+      end
+      else if reader.ValueSpanEquals('auth_required') then
+      begin
+        if reader.Read then
+          Result.AuthRequired := reader.GetBoolean;
+      end
+      else if reader.ValueSpanEquals('tls_required') then
+      begin
+        if reader.Read then
+          Result.TlsRequired := reader.GetBoolean;
+      end
+      else if reader.ValueSpanEquals('tls_verify') then
+      begin
+        if reader.Read then
+          Result.TlsVerify := reader.GetBoolean;
+      end
+      else if reader.ValueSpanEquals('tls_available') then
+      begin
+        if reader.Read then
+          Result.TlsAvailable := reader.GetBoolean;
+      end
+      else if reader.ValueSpanEquals('jetstream') then
+      begin
+        if reader.Read then
+          Result.Jetstream := reader.GetBoolean;
+      end
+      else if reader.ValueSpanEquals('api_lvl') then
+      begin
+        if reader.Read then
+          Result.JsApiLevel := reader.GetInt32;
+      end
+      else if reader.ValueSpanEquals('nonce') then
+      begin
+        if reader.Read then
+          Result.Nonce := reader.GetString;
+      end
+      else if reader.ValueSpanEquals('cluster') then
+      begin
+        if reader.Read then
+          Result.Cluster := reader.GetString;
+      end
+      else if reader.ValueSpanEquals('cluster_dynamic') then
+      begin
+        if reader.Read then
+          Result.ClusterDynamic := reader.GetBoolean;
+      end
+      else if reader.ValueSpanEquals('domain') then
+      begin
+        if reader.Read then
+          Result.Domain := reader.GetString;
+      end
+      else if reader.ValueSpanEquals('remote_account') then
+      begin
+        if reader.Read then
+          Result.RemoteAccount := reader.GetString;
+      end
+      else if reader.ValueSpanEquals('acc_is_sys') then
+      begin
+        if reader.Read then
+          Result.IsSystemAccount := reader.GetBoolean;
+      end
+      else if reader.ValueSpanEquals('ldm') then
+      begin
+        if reader.Read then
+          Result.LameDuckMode := reader.GetBoolean;
+      end
+      else if reader.ValueSpanEquals('connect_urls') then
+        ReadStringArray(Result.ConnectUrls)
+      else if reader.ValueSpanEquals('ws_connect_urls') then
+        ReadStringArray(Result.WsConnectUrls)
+      else
+      begin
+        if reader.Read then
+        begin
+          if reader.TokenType in [TJsonTokenType.StartObject, TJsonTokenType.StartArray] then
+            reader.Skip;
+        end;
+      end;
     end;
-  finally
-    obj.Free;
+  except
+    on E: EDextNatsProtocolError do
+      raise;
+    on E: EJsonException do
+      raise EDextNatsProtocolError.CreateFmt(
+        'Malformed INFO payload received from NATS server: %s', [AJson]);
   end;
 end;
 
@@ -472,7 +935,7 @@ end;
 
 class function TNatsConnectOptions.CreateDefault: TNatsConnectOptions;
 begin
-  FillChar(Result, SizeOf(Result), 0);
+  Result := Default(TNatsConnectOptions);
   Result.Verbose := False;
   Result.Pedantic := False;
   Result.TlsRequired := False;
@@ -481,110 +944,120 @@ begin
   Result.Protocol := 1;
   Result.Echo := True;
   Result.Headers := True;
+  Result.NoResponders := True;
 end;
 
 function TNatsConnectOptions.ToJson: string;
 var
-  sb: TStringBuilder;
+  w: TNatsByteWriter;
 begin
-  sb := TStringBuilder.Create;
-  try
-    sb.Append('{');
-    sb.Append('"verbose":').Append(NatsBoolStr(Verbose)).Append(',');
-    sb.Append('"pedantic":').Append(NatsBoolStr(Pedantic)).Append(',');
-    sb.Append('"tls_required":').Append(NatsBoolStr(TlsRequired)).Append(',');
-    if AuthToken <> '' then
-      sb.Append('"auth_token":"').Append(NatsJsonEscape(AuthToken)).Append('",');
-    if User <> '' then
-      sb.Append('"user":"').Append(NatsJsonEscape(User)).Append('",');
-    if Password <> '' then
-      sb.Append('"pass":"').Append(NatsJsonEscape(Password)).Append('",');
-    if JWT <> '' then
-      sb.Append('"jwt":"').Append(NatsJsonEscape(JWT)).Append('",');
-    if Sig <> '' then
-      sb.Append('"sig":"').Append(NatsJsonEscape(Sig)).Append('",');
-    sb.Append('"name":"').Append(NatsJsonEscape(Name)).Append('",');
-    sb.Append('"lang":"').Append(NatsJsonEscape(Lang)).Append('",');
-    sb.Append('"version":"').Append(NatsJsonEscape(Version)).Append('",');
-    sb.Append('"protocol":').Append(Protocol).Append(',');
-    sb.Append('"echo":').Append(NatsBoolStr(Echo)).Append(',');
-    sb.Append('"headers":').Append(NatsBoolStr(Headers)).Append(',');
-    sb.Append('"no_responders":').Append(NatsBoolStr(NoResponders));
-    sb.Append('}');
-    Result := sb.ToString;
-  finally
-    sb.Free;
-  end;
+  w.Reset;
+  WriteConnectJson(Self, w);
+  Result := TEncoding.UTF8.GetString(w.ToBytes);
 end;
 
 { Frame encoders }
 
 function NatsEncodeConnect(const AOptions: TNatsConnectOptions): TBytes;
+var
+  w: TNatsByteWriter;
 begin
-  Result := TEncoding.UTF8.GetBytes('CONNECT ' + AOptions.ToJson + NATS_CRLF);
+  w.Reset;
+  w.WriteAscii('CONNECT ');
+  WriteConnectJson(AOptions, w);
+  w.WriteCrLf;
+  Result := w.ToBytes;
 end;
 
 function NatsEncodePub(const ASubject, AReplyTo: string; const APayload: TBytes): TBytes;
 var
-  line: string;
+  w: TNatsByteWriter;
 begin
-  if AReplyTo = '' then
-    line := Format('PUB %s %d' + NATS_CRLF, [ASubject, Length(APayload)])
-  else
-    line := Format('PUB %s %s %d' + NATS_CRLF, [ASubject, AReplyTo, Length(APayload)]);
-
-  Result := NatsConcatBytes([TEncoding.UTF8.GetBytes(line), APayload, TEncoding.UTF8.GetBytes(NATS_CRLF)]);
+  w.Reset;
+  w.WriteAscii('PUB ');
+  w.WriteUtf8(ASubject);
+  w.WriteByte(Ord(' '));
+  if AReplyTo <> '' then
+  begin
+    w.WriteUtf8(AReplyTo);
+    w.WriteByte(Ord(' '));
+  end;
+  w.WriteIntDec(Length(APayload));
+  w.WriteCrLf;
+  w.WriteBytes(APayload);
+  w.WriteCrLf;
+  Result := w.ToBytes;
 end;
 
 function NatsEncodeHPub(const ASubject, AReplyTo: string; const AHeaders: TNatsHeaders;
   const APayload: TBytes): TBytes;
 var
+  w: TNatsByteWriter;
   headerBlock: TBytes;
-  line: string;
 begin
   headerBlock := AHeaders.Encode;
 
-  if AReplyTo = '' then
-    line := Format('HPUB %s %d %d' + NATS_CRLF,
-      [ASubject, Length(headerBlock), Length(headerBlock) + Length(APayload)])
-  else
-    line := Format('HPUB %s %s %d %d' + NATS_CRLF,
-      [ASubject, AReplyTo, Length(headerBlock), Length(headerBlock) + Length(APayload)]);
-
-  Result := NatsConcatBytes([TEncoding.UTF8.GetBytes(line), headerBlock, APayload,
-    TEncoding.UTF8.GetBytes(NATS_CRLF)]);
+  w.Reset;
+  w.WriteAscii('HPUB ');
+  w.WriteUtf8(ASubject);
+  w.WriteByte(Ord(' '));
+  if AReplyTo <> '' then
+  begin
+    w.WriteUtf8(AReplyTo);
+    w.WriteByte(Ord(' '));
+  end;
+  w.WriteIntDec(Length(headerBlock));
+  w.WriteByte(Ord(' '));
+  w.WriteIntDec(Length(headerBlock) + Length(APayload));
+  w.WriteCrLf;
+  w.WriteBytes(headerBlock);
+  w.WriteBytes(APayload);
+  w.WriteCrLf;
+  Result := w.ToBytes;
 end;
 
 function NatsEncodeSub(const ASubject, AQueue: string; ASid: Integer): TBytes;
 var
-  line: string;
+  w: TNatsByteWriter;
 begin
-  if AQueue = '' then
-    line := Format('SUB %s %d' + NATS_CRLF, [ASubject, ASid])
-  else
-    line := Format('SUB %s %s %d' + NATS_CRLF, [ASubject, AQueue, ASid]);
-  Result := TEncoding.UTF8.GetBytes(line);
+  w.Reset;
+  w.WriteAscii('SUB ');
+  w.WriteUtf8(ASubject);
+  w.WriteByte(Ord(' '));
+  if AQueue <> '' then
+  begin
+    w.WriteUtf8(AQueue);
+    w.WriteByte(Ord(' '));
+  end;
+  w.WriteIntDec(ASid);
+  w.WriteCrLf;
+  Result := w.ToBytes;
 end;
 
 function NatsEncodeUnsub(ASid: Integer; AMaxMsgs: Integer): TBytes;
 var
-  line: string;
+  w: TNatsByteWriter;
 begin
-  if AMaxMsgs <= 0 then
-    line := Format('UNSUB %d' + NATS_CRLF, [ASid])
-  else
-    line := Format('UNSUB %d %d' + NATS_CRLF, [ASid, AMaxMsgs]);
-  Result := TEncoding.UTF8.GetBytes(line);
+  w.Reset;
+  w.WriteAscii('UNSUB ');
+  w.WriteIntDec(ASid);
+  if AMaxMsgs > 0 then
+  begin
+    w.WriteByte(Ord(' '));
+    w.WriteIntDec(AMaxMsgs);
+  end;
+  w.WriteCrLf;
+  Result := w.ToBytes;
 end;
 
 function NatsEncodePing: TBytes;
 begin
-  Result := TEncoding.UTF8.GetBytes('PING' + NATS_CRLF);
+  Result := GNatsEncodedPing;
 end;
 
 function NatsEncodePong: TBytes;
 begin
-  Result := TEncoding.UTF8.GetBytes('PONG' + NATS_CRLF);
+  Result := GNatsEncodedPong;
 end;
 
 { TDextNatsFrameParser }
@@ -598,11 +1071,29 @@ begin
 end;
 
 procedure TDextNatsFrameParser.Append(const AData: TByteSpan);
+var
+  needed, cap: Integer;
 begin
   if AData.Length = 0 then Exit;
 
-  if FBufferLen + AData.Length > Length(FBuffer) then
-    SetLength(FBuffer, FBufferLen + AData.Length + 4096);
+  needed := FBufferLen + AData.Length;
+  if needed > Length(FBuffer) then
+  begin
+    // Geometric / next power-of-two capacity (not linear +4096 only).
+    cap := Length(FBuffer);
+    if cap = 0 then
+      cap := 4096;
+    while cap < needed do
+    begin
+      if cap > (MaxInt div 2) then
+      begin
+        cap := needed;
+        Break;
+      end;
+      cap := cap * 2;
+    end;
+    SetLength(FBuffer, cap);
+  end;
 
   Move(AData.Data^, FBuffer[FBufferLen], AData.Length);
   Inc(FBufferLen, AData.Length);
@@ -651,93 +1142,122 @@ begin
   Dec(FBufferLen, ACount);
 end;
 
-function TDextNatsFrameParser.ParseControlLine(const ALine: string; out AFrame: TNatsFrame;
+function TDextNatsFrameParser.ParseControlLine(AOffset, ALength: Integer; out AFrame: TNatsFrame;
   out AHeaderBytes, ATotalBytes: Integer): Boolean;
 var
-  parts: TArray<string>;
-  cmd: string;
-  sp: Integer;
+  pos, lineEnd: Integer;
+  opStart, opLen: Integer;
+  t1s, t1l, t2s, t2l, t3s, t3l, t4s, t4l, t5s, t5l: Integer;
+  tokCount: Integer;
+  errText: string;
 begin
   AHeaderBytes := 0;
   ATotalBytes := 0;
-  FillChar(AFrame, SizeOf(AFrame), 0);
+  AFrame := Default(TNatsFrame);
 
-  if ALine = '' then Exit(False);
+  if ALength <= 0 then
+    Exit(False);
 
-  sp := ALine.IndexOf(' ');
-  if sp < 0 then
-    cmd := ALine
-  else
-    cmd := Copy(ALine, 1, sp);
+  lineEnd := AOffset + ALength;
+  pos := AOffset;
+  if not NatsNextToken(FBuffer, pos, lineEnd, opStart, opLen) then
+    Exit(False);
 
-  if SameText(cmd, 'PING') then
+  if NatsOpcodeEquals(FBuffer, opStart, opLen, 'PING') then
   begin
     AFrame.Kind := nfPing;
     Result := True;
   end
-  else if SameText(cmd, 'PONG') then
+  else if NatsOpcodeEquals(FBuffer, opStart, opLen, 'PONG') then
   begin
     AFrame.Kind := nfPong;
     Result := True;
   end
-  else if cmd = '+OK' then
+  else if NatsOpcodeEquals(FBuffer, opStart, opLen, '+OK') then
   begin
     AFrame.Kind := nfOK;
     Result := True;
   end
-  else if SameText(cmd, '-ERR') then
+  else if NatsOpcodeEquals(FBuffer, opStart, opLen, '-ERR') then
   begin
     AFrame.Kind := nfErr;
-    AFrame.ErrorText := Trim(Copy(ALine, 5, MaxInt));
-    AFrame.ErrorText := AFrame.ErrorText.Trim(['''']);
+    errText := Trim(NatsBytesToUtf8(FBuffer, pos, lineEnd - pos));
+    AFrame.ErrorText := errText.Trim(['''']);
     Result := True;
   end
-  else if SameText(cmd, 'INFO') then
+  else if NatsOpcodeEquals(FBuffer, opStart, opLen, 'INFO') then
   begin
     AFrame.Kind := nfInfo;
-    AFrame.InfoJson := Trim(Copy(ALine, 5, MaxInt));
+    AFrame.InfoJson := Trim(NatsBytesToUtf8(FBuffer, pos, lineEnd - pos));
     Result := True;
   end
-  else if SameText(cmd, 'MSG') then
+  else if NatsOpcodeEquals(FBuffer, opStart, opLen, 'MSG') then
   begin
     AFrame.Kind := nfMsg;
-    parts := NatsSplitLine(ALine);
     // MSG <subject> <sid> [reply-to] <#bytes>
-    if (Length(parts) < 4) or (Length(parts) > 5) then Exit(False);
+    tokCount := 0;
+    if NatsNextToken(FBuffer, pos, lineEnd, t1s, t1l) then Inc(tokCount) else t1l := 0;
+    if NatsNextToken(FBuffer, pos, lineEnd, t2s, t2l) then Inc(tokCount) else t2l := 0;
+    if NatsNextToken(FBuffer, pos, lineEnd, t3s, t3l) then Inc(tokCount) else t3l := 0;
+    if NatsNextToken(FBuffer, pos, lineEnd, t4s, t4l) then Inc(tokCount) else t4l := 0;
+    if NatsNextToken(FBuffer, pos, lineEnd, t5s, t5l) then
+      Exit(False); // too many tokens
 
-    AFrame.Subject := parts[1];
-    if not TryStrToInt(parts[2], AFrame.Sid) then Exit(False);
+    if (tokCount < 3) or (tokCount > 4) then
+      Exit(False);
 
-    if Length(parts) = 4 then
-      ATotalBytes := StrToIntDef(parts[3], -1)
+    AFrame.Subject := NatsBytesToUtf8(FBuffer, t1s, t1l);
+    if not NatsTryParseIntDec(FBuffer, t2s, t2l, AFrame.Sid) then
+      Exit(False);
+
+    if tokCount = 3 then
+    begin
+      if not NatsTryParseIntDec(FBuffer, t3s, t3l, ATotalBytes) then
+        Exit(False);
+    end
     else
     begin
-      AFrame.ReplyTo := parts[3];
-      ATotalBytes := StrToIntDef(parts[4], -1);
+      AFrame.ReplyTo := NatsBytesToUtf8(FBuffer, t3s, t3l);
+      if not NatsTryParseIntDec(FBuffer, t4s, t4l, ATotalBytes) then
+        Exit(False);
     end;
 
     Result := ATotalBytes >= 0;
   end
-  else if SameText(cmd, 'HMSG') then
+  else if NatsOpcodeEquals(FBuffer, opStart, opLen, 'HMSG') then
   begin
     AFrame.Kind := nfHMsg;
-    parts := NatsSplitLine(ALine);
     // HMSG <subject> <sid> [reply-to] <#header-bytes> <#total-bytes>
-    if (Length(parts) < 5) or (Length(parts) > 6) then Exit(False);
+    tokCount := 0;
+    if NatsNextToken(FBuffer, pos, lineEnd, t1s, t1l) then Inc(tokCount) else t1l := 0;
+    if NatsNextToken(FBuffer, pos, lineEnd, t2s, t2l) then Inc(tokCount) else t2l := 0;
+    if NatsNextToken(FBuffer, pos, lineEnd, t3s, t3l) then Inc(tokCount) else t3l := 0;
+    if NatsNextToken(FBuffer, pos, lineEnd, t4s, t4l) then Inc(tokCount) else t4l := 0;
+    if NatsNextToken(FBuffer, pos, lineEnd, t5s, t5l) then Inc(tokCount) else t5l := 0;
+    if NatsNextToken(FBuffer, pos, lineEnd, opStart, opLen) then
+      Exit(False); // too many tokens
 
-    AFrame.Subject := parts[1];
-    if not TryStrToInt(parts[2], AFrame.Sid) then Exit(False);
+    if (tokCount < 4) or (tokCount > 5) then
+      Exit(False);
 
-    if Length(parts) = 5 then
+    AFrame.Subject := NatsBytesToUtf8(FBuffer, t1s, t1l);
+    if not NatsTryParseIntDec(FBuffer, t2s, t2l, AFrame.Sid) then
+      Exit(False);
+
+    if tokCount = 4 then
     begin
-      AHeaderBytes := StrToIntDef(parts[3], -1);
-      ATotalBytes := StrToIntDef(parts[4], -1);
+      if not NatsTryParseIntDec(FBuffer, t3s, t3l, AHeaderBytes) then
+        Exit(False);
+      if not NatsTryParseIntDec(FBuffer, t4s, t4l, ATotalBytes) then
+        Exit(False);
     end
     else
     begin
-      AFrame.ReplyTo := parts[3];
-      AHeaderBytes := StrToIntDef(parts[4], -1);
-      ATotalBytes := StrToIntDef(parts[5], -1);
+      AFrame.ReplyTo := NatsBytesToUtf8(FBuffer, t3s, t3l);
+      if not NatsTryParseIntDec(FBuffer, t4s, t4l, AHeaderBytes) then
+        Exit(False);
+      if not NatsTryParseIntDec(FBuffer, t5s, t5l, ATotalBytes) then
+        Exit(False);
     end;
 
     Result := (AHeaderBytes >= 0) and (ATotalBytes >= AHeaderBytes);
@@ -761,8 +1281,7 @@ var
   payload: TBytes;
   payloadLen: Integer;
 begin
-  Result := False;
-  FillChar(AFrame, SizeOf(AFrame), 0);
+  AFrame := Default(TNatsFrame);
 
   if not FHasPendingControl then
   begin
@@ -770,9 +1289,10 @@ begin
     if crlfIdx < 0 then
       Exit(False);
 
-    line := TEncoding.UTF8.GetString(FBuffer, 0, crlfIdx);
-    if not ParseControlLine(line, FPendingFrame, headerBytes, totalBytes) then
+    // Opcode match on raw bytes — avoid GetString of the whole line on the hot path.
+    if not ParseControlLine(0, crlfIdx, FPendingFrame, headerBytes, totalBytes) then
     begin
+      line := NatsBytesToUtf8(FBuffer, 0, crlfIdx);
       ShiftBuffer(crlfIdx + 2);
       raise EDextNatsProtocolError.CreateFmt('Malformed NATS protocol line: "%s"', [line]);
     end;
@@ -810,6 +1330,7 @@ begin
   end
   else
   begin
+    // Single Move into owned Payload TBytes (no double copy).
     SetLength(payload, FPendingTotalBytes);
     if FPendingTotalBytes > 0 then
       Move(FBuffer[FPendingLineLength], payload[0], FPendingTotalBytes);
@@ -821,5 +1342,9 @@ begin
   FHasPendingControl := False;
   Result := True;
 end;
+
+initialization
+  GNatsEncodedPing := BytesOf(RawByteString('PING'#13#10));
+  GNatsEncodedPong := BytesOf(RawByteString('PONG'#13#10));
 
 end.
